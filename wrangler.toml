@@ -1,0 +1,11 @@
+name = "cartridges-igdb-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-25"
+workers_dev = true
+
+[cache]
+enabled = true
+
+[[kv_namespaces]]
+binding = "IGDB_KV"
+id = "e9c81e078f914f02a9f3ab751da64336"
