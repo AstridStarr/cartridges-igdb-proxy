@@ -94,6 +94,76 @@ test("extractRelatedGames keeps only own add-ons and main-series collection game
   assert.equal(extractRelatedGames(game, [], true).some((r) => r.id === 14), true);
 });
 
+test("extractRelatedGames includes reverse-linked child DLCs and /game/:id requests child_dlcs", async () => {
+  const game = {
+    id: 258,
+    dlcs: [{ id: 101, name: "Own DLC" }],
+  };
+  const childDlcs = [
+    { id: 101, name: "Own DLC", game_type: 1 },
+    { id: 102, name: "DLC Child", game_type: 1 },
+    { id: 103, name: "Expansion Child", game_type: 2 },
+    { id: 104, name: "Update Child", game_type: 14 },
+  ];
+  assert.deepEqual(
+    extractRelatedGames(game, [], false, childDlcs).map((r) => [r.id, r.relation]),
+    [
+      [101, "dlc"],
+      [102, "dlc"],
+      [103, "expansion"],
+      [104, "dlc"],
+    ]
+  );
+
+  resetMemoryTokenForTests();
+  const originalFetch = globalThis.fetch;
+  let capturedMultiBody = "";
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).startsWith("https://id.twitch.tv/oauth2/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 7200 }), {
+        status: 200,
+      });
+    }
+    if (String(url) === "https://api.igdb.com/v4/multiquery") {
+      capturedMultiBody = String(init.body);
+      return new Response(
+        JSON.stringify([
+          { name: "game", result: [{ ...game, name: "Hollow Knight" }] },
+          { name: "ttb", result: [] },
+          { name: "versions", result: [] },
+          { name: "child_dlcs", result: childDlcs },
+        ]),
+        { status: 200 }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    const env = {
+      TWITCH_CLIENT_ID: "cid",
+      TWITCH_CLIENT_SECRET: "sec",
+      __TEST_CACHE: createMemoryCache(),
+    };
+    const resp = await worker.fetch(new Request("https://proxy.test/game/258"), env);
+    assert.equal(resp.status, 200);
+    assert.ok(capturedMultiBody.includes('query games "child_dlcs"'));
+    assert.ok(capturedMultiBody.includes("where parent_game = 258 & game_type = (1,2,4,14);"));
+    const body = await resp.json();
+    assert.deepEqual(
+      body.related_games.map((r) => [r.id, r.relation]),
+      [
+        [101, "dlc"],
+        [102, "dlc"],
+        [103, "expansion"],
+        [104, "dlc"],
+      ]
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("extractSimilarGames excludes non-main games and NSFW titles unless includeNsfw is true", () => {
   const game = {
     id: 1,

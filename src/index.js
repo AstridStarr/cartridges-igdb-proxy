@@ -15,7 +15,7 @@ const GAME_DETAIL_SWR_SEC = 3600;        // 1 hour stale-while-revalidate
 const SEARCH_POOL_LIMIT = 100;
 const MAX_SEARCH_OFFSET = SEARCH_POOL_LIMIT;
 const CACHE_ORIGIN = "https://cache.cartridges.internal";
-const CACHE_SCHEMA_VERSION = 8;
+const CACHE_SCHEMA_VERSION = 9;
 const TWITCH_TIMEOUT_MS = 8000;
 const IGDB_TIMEOUT_MS = 10000;
 
@@ -602,7 +602,7 @@ export function relationFromCollectionGameType(gameType) {
   }
 }
 
-export function extractRelatedGames(game, versionBlocks = [], includeNsfw = false) {
+export function extractRelatedGames(game, versionBlocks = [], includeNsfw = false, childDlcs = []) {
   const seen = new Set([game.id]);
   const out = [];
 
@@ -623,6 +623,10 @@ export function extractRelatedGames(game, versionBlocks = [], includeNsfw = fals
   for (const item of game.expansions || []) pushRef(item, "expansion");
   for (const item of game.standalone_expansions || []) pushRef(item, "expansion");
   for (const item of game.dlcs || []) pushRef(item, "dlc");
+  for (const item of childDlcs || []) {
+    const relation = item?.game_type === 2 || item?.game_type === 4 ? "expansion" : "dlc";
+    pushRef(item, relation);
+  }
   for (const item of game.remakes || []) pushRef(item, "remake");
   for (const item of game.remasters || []) pushRef(item, "remaster");
 
@@ -1524,6 +1528,12 @@ export default {
           `  where game = ${gameId};`,
           `  limit 10;`,
           `};`,
+          `query games "child_dlcs" {`,
+          `  fields id, name, cover.image_id, first_release_date, game_type, themes;`,
+          `  where parent_game = ${gameId} & game_type = (1,2,4,14);`,
+          `  sort first_release_date asc;`,
+          `  limit 20;`,
+          `};`,
         ].join("\n");
 
         try {
@@ -1554,6 +1564,7 @@ export default {
           let game = null;
           let ttb = null;
           let versions = [];
+          let childDlcs = [];
           if (Array.isArray(blocks)) {
             for (const block of blocks) {
               if (block?.name === "game" && Array.isArray(block.result) && block.result.length > 0) {
@@ -1564,6 +1575,9 @@ export default {
               }
               if (block?.name === "versions" && Array.isArray(block.result)) {
                 versions = block.result;
+              }
+              if (block?.name === "child_dlcs" && Array.isArray(block.result)) {
+                childDlcs = block.result;
               }
             }
           }
@@ -1578,7 +1592,7 @@ export default {
             );
           }
 
-          const relatedGames = extractRelatedGames(game, versions, includeNsfw);
+          const relatedGames = extractRelatedGames(game, versions, includeNsfw, childDlcs);
           const similarGames = extractSimilarGames(game, includeNsfw);
           const videos = extractVideos(game);
           const steamAppId = extractSteamAppId(game);
