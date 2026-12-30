@@ -15,7 +15,7 @@ const GAME_DETAIL_SWR_SEC = 3600;        // 1 hour stale-while-revalidate
 const SEARCH_POOL_LIMIT = 100;
 const MAX_SEARCH_OFFSET = SEARCH_POOL_LIMIT;
 const CACHE_ORIGIN = "https://cache.cartridges.internal";
-const CACHE_SCHEMA_VERSION = 7;
+const CACHE_SCHEMA_VERSION = 8;
 const TWITCH_TIMEOUT_MS = 8000;
 const IGDB_TIMEOUT_MS = 10000;
 
@@ -371,12 +371,15 @@ const DETAIL_FIELDS = [
   "collections.games.first_release_date",
   "collections.games.platforms.name",
   "collections.games.themes",
+  "collections.games.version_parent",
   "similar_games.id",
   "similar_games.name",
   "similar_games.cover.image_id",
   "similar_games.first_release_date",
   "similar_games.platforms.name",
   "similar_games.themes",
+  "similar_games.game_type",
+  "similar_games.version_parent",
 ].join(",");
 
 let memoryToken = null;
@@ -584,30 +587,22 @@ function toRelatedRef(item, relation) {
 
 export function relationFromCollectionGameType(gameType) {
   switch (gameType) {
-    case 1:  // DLC / Addon
-    case 14: // Update / Free content pack
-      return "dlc";
-    case 2:  // Expansion
-    case 4:  // Standalone Expansion
-      return "expansion";
+    case 0:  // Main Game
+    case 10: // Expanded Game
+    case null:
+    case undefined:
+      return "series";
     case 8:
       return "remake";
     case 9:
       return "remaster";
-    case 3:  // Bundle
-    case 10: // Expanded Game
-    case 13: // Pack
-      return "edition";
-    case 5:  // Mod
-    case 11: // Port
-    case 12: // Fork
-      return null; // exclude unofficial mods/ports/forks
     default:
-      return "series";
+      // Exclude DLCs, expansions, bundles, episodes, seasons, mods, ports, forks, packs, updates
+      return null;
   }
 }
 
-export function extractRelatedGames(game, versionBlocks, includeNsfw = false) {
+export function extractRelatedGames(game, versionBlocks = [], includeNsfw = false) {
   const seen = new Set([game.id]);
   const out = [];
 
@@ -631,13 +626,7 @@ export function extractRelatedGames(game, versionBlocks, includeNsfw = false) {
   for (const item of game.remakes || []) pushRef(item, "remake");
   for (const item of game.remasters || []) pushRef(item, "remaster");
 
-  if (Array.isArray(versionBlocks)) {
-    for (const v of versionBlocks) {
-      for (const item of v?.games || []) {
-        pushRef(item, "edition");
-      }
-    }
-  }
+  // Intentionally ignore versionBlocks so alternative editions do not clutter related_games.
 
   for (const col of game.collections || []) {
     const sorted = [...(col?.games || [])].sort((a, b) => {
@@ -650,8 +639,9 @@ export function extractRelatedGames(game, versionBlocks, includeNsfw = false) {
       return dateA - dateB;
     });
     for (const item of sorted) {
-      if (isMobileOnlyGame(item)) continue;
+      if (!isMainGame(item) || isMobileOnlyGame(item)) continue;
       const relation = relationFromCollectionGameType(item?.game_type);
+      if (!relation) continue;
       pushRef(item, relation);
     }
   }
@@ -663,6 +653,7 @@ export function extractSimilarGames(game, includeNsfw = false) {
   const seen = new Set([game.id]);
   const out = [];
   for (const item of game.similar_games || []) {
+    if (!isMainGame(item)) continue;
     if (isMobileOnlyGame(item)) continue;
     if (!includeNsfw && isNsfwGame(item)) continue;
     const ref = toRelatedRef(item, "similar");

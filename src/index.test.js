@@ -30,43 +30,63 @@ function createMemoryCache() {
   };
 }
 
-test("relationFromCollectionGameType maps expected IGDB types and skips mods/ports/forks", () => {
+test("relationFromCollectionGameType maps only series-level main-family types", () => {
   assert.equal(relationFromCollectionGameType(0), "series");
-  assert.equal(relationFromCollectionGameType(1), "dlc");
-  assert.equal(relationFromCollectionGameType(14), "dlc");
-  assert.equal(relationFromCollectionGameType(2), "expansion");
-  assert.equal(relationFromCollectionGameType(4), "expansion");
+  assert.equal(relationFromCollectionGameType(10), "series");
+  assert.equal(relationFromCollectionGameType(undefined), "series");
+  assert.equal(relationFromCollectionGameType(null), "series");
   assert.equal(relationFromCollectionGameType(8), "remake");
   assert.equal(relationFromCollectionGameType(9), "remaster");
-  assert.equal(relationFromCollectionGameType(3), "edition");
-  assert.equal(relationFromCollectionGameType(10), "edition");
-  assert.equal(relationFromCollectionGameType(13), "edition");
-  assert.equal(relationFromCollectionGameType(5), null);
-  assert.equal(relationFromCollectionGameType(11), null);
-  assert.equal(relationFromCollectionGameType(12), null);
+  for (const gameType of [1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14]) {
+    assert.equal(relationFromCollectionGameType(gameType), null, `game_type ${gameType}`);
+  }
 });
 
-test("extractRelatedGames sorts undated collection entries after dated entries, skips mods, and filters NSFW by default", () => {
+test("extractRelatedGames keeps only own add-ons and main-series collection games", () => {
   const game = {
     id: 1,
+    parent_game: { id: 2, name: "Base Game" },
+    version_parent: { id: 3, name: "Original Version" },
+    dlcs: [{ id: 4, name: "Own DLC" }],
+    expansions: [{ id: 5, name: "Own Expansion" }],
+    standalone_expansions: [{ id: 6, name: "Own Standalone Expansion" }],
+    remakes: [{ id: 7, name: "Own Remake" }],
+    remasters: [{ id: 8, name: "Own Remaster" }],
     collections: [
       {
         name: "Hollow Knight",
         games: [
           { id: 10, name: "TBD Sequel", game_type: 0 },
           { id: 11, name: "Gun Mod", game_type: 5, first_release_date: 1600000000 },
-          { id: 12, name: "Godmaster", game_type: 1, first_release_date: 1534982400 },
+          { id: 12, name: "Other Game DLC", game_type: 1, first_release_date: 1534982400 },
+          { id: 15, name: "Other Game Expansion", game_type: 2, first_release_date: 1534982401 },
+          { id: 16, name: "Other Game Bundle", game_type: 3, first_release_date: 1534982402 },
+          { id: 17, name: "Alternate Version", game_type: 0, version_parent: { id: 1 }, first_release_date: 1534982403 },
           { id: 13, name: "Silksong", game_type: 0, first_release_date: 1756944000 },
           { id: 14, name: "Adult Spinoff", game_type: 0, first_release_date: 1700000000, themes: [42] },
+          { id: 18, name: "Remade Classic", game_type: 8, first_release_date: 1710000000 },
+          { id: 19, name: "Remastered Classic", game_type: 9, first_release_date: 1720000000 },
         ],
       },
     ],
   };
 
   assert.deepEqual(
-    extractRelatedGames(game, [], false).map((r) => [r.name, r.relation]),
+    extractRelatedGames(
+      game,
+      [{ games: [{ id: 99, name: "Deluxe Edition" }] }],
+      false
+    ).map((r) => [r.name, r.relation]),
     [
-      ["Godmaster", "dlc"],
+      ["Base Game", "parent"],
+      ["Original Version", "parent"],
+      ["Own Expansion", "expansion"],
+      ["Own Standalone Expansion", "expansion"],
+      ["Own DLC", "dlc"],
+      ["Own Remake", "remake"],
+      ["Own Remaster", "remaster"],
+      ["Remade Classic", "remake"],
+      ["Remastered Classic", "remaster"],
       ["Silksong", "series"],
       ["TBD Sequel", "series"],
     ]
@@ -74,12 +94,17 @@ test("extractRelatedGames sorts undated collection entries after dated entries, 
   assert.equal(extractRelatedGames(game, [], true).some((r) => r.id === 14), true);
 });
 
-test("extractSimilarGames excludes NSFW titles unless includeNsfw is true", () => {
+test("extractSimilarGames excludes non-main games and NSFW titles unless includeNsfw is true", () => {
   const game = {
     id: 1,
     similar_games: [
       { id: 2, name: "Safe Game", themes: [1] },
       { id: 3, name: "Erotic Game", themes: [42] },
+      { id: 4, name: "DLC Game", game_type: 1 },
+      { id: 5, name: "Expansion Game", game_type: 2 },
+      { id: 6, name: "Mod Game", game_type: 5 },
+      { id: 7, name: "Alternate Version", game_type: 0, version_parent: { id: 9 } },
+      { id: 8, name: "Mobile Game", platforms: [{ id: 34, name: "Android" }] },
     ],
   };
   assert.deepEqual(extractSimilarGames(game, false).map((g) => g.id), [2]);
