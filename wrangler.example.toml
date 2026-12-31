@@ -1,0 +1,14 @@
+name = "cartridges-igdb-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-25"
+workers_dev = true
+
+[cache]
+enabled = true
+
+# Optional: caches Twitch OAuth tokens across worker isolates.
+# Create one with `npx wrangler kv namespace create IGDB_KV` and paste its id below,
+# or remove this block to fetch tokens in-memory per isolate.
+[[kv_namespaces]]
+binding = "IGDB_KV"
+id = "YOUR_KV_NAMESPACE_ID"
