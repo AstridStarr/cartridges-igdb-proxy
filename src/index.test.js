@@ -149,6 +149,7 @@ test("extractRelatedGames includes reverse-linked child DLCs and /game/:id reque
     assert.equal(resp.status, 200);
     assert.ok(capturedMultiBody.includes('query games "child_dlcs"'));
     assert.ok(capturedMultiBody.includes("where parent_game = 258 & game_type = (1,2,4,14);"));
+    assert.equal(capturedMultiBody.includes('query game_versions "versions"'), false);
     const body = await resp.json();
     assert.deepEqual(
       body.related_games.map((r) => [r.id, r.relation]),
@@ -376,15 +377,18 @@ test("/home returns only trending, top_rated, and most_anticipated with NSFW fil
 test("getTwitchToken forceRefresh bypasses an in-flight non-forced KV lookup", async () => {
   resetMemoryTokenForTests();
   const originalFetch = globalThis.fetch;
+  let oauthCalls = 0;
   let releaseKv;
   const kvGate = new Promise((resolve) => {
     releaseKv = resolve;
   });
 
-  globalThis.fetch = async () =>
-    new Response(JSON.stringify({ access_token: "fresh-tok", expires_in: 7200 }), {
+  globalThis.fetch = async () => {
+    oauthCalls += 1;
+    return new Response(JSON.stringify({ access_token: "fresh-tok", expires_in: 7200 }), {
       status: 200,
     });
+  };
 
   try {
     const env = {
@@ -403,7 +407,10 @@ test("getTwitchToken forceRefresh bypasses an in-flight non-forced KV lookup", a
     const forcedToken = await getTwitchToken(env, true);
     assert.equal(forcedToken, "fresh-tok");
     releaseKv();
-    await normalPromise;
+    assert.equal(await normalPromise, "fresh-tok");
+    // The late stale KV response must not overwrite the freshly refreshed in-memory token.
+    assert.equal(await getTwitchToken(env, false), "fresh-tok");
+    assert.equal(oauthCalls, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -992,4 +999,128 @@ test("/browse builds company and genre filters and rejects invalid or empty requ
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("/browse edge cache stores normalized results and has_more", async () => {
+  resetMemoryTokenForTests();
+  const originalFetch = globalThis.fetch;
+  let igdbCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith("https://id.twitch.tv/oauth2/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 7200 }), {
+        status: 200,
+      });
+    }
+    if (String(url) === "https://api.igdb.com/v4/games") {
+      igdbCalls += 1;
+      return new Response(
+        JSON.stringify([
+          {
+            id: 30,
+            name: "First",
+            game_type: 0,
+            themes: [1],
+            external_games: [{ external_game_source: 1, uid: "123" }],
+          },
+          { id: 31, name: "Second", game_type: 0, themes: [2] },
+          { id: 32, name: "Third", game_type: 0 },
+        ]),
+        { status: 200 }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    const cache = createMemoryCache();
+    const env = {
+      TWITCH_CLIENT_ID: "cid",
+      TWITCH_CLIENT_SECRET: "sec",
+      __TEST_CACHE: cache,
+    };
+    const url = "https://proxy.test/browse?section=top_rated&limit=2&offset=0";
+
+    const resp1 = await worker.fetch(new Request(url), env);
+    assert.equal(resp1.status, 200);
+    const body1 = await resp1.json();
+    assert.deepEqual(body1.results.map((g) => g.id), [30, 31]);
+    assert.equal(body1.results[0].steam_app_id, 123);
+    assert.equal(body1.results[0].themes, undefined);
+    assert.equal(body1.results[0].external_games, undefined);
+    assert.equal(body1.has_more, true);
+
+    const cachedResp = await cache.match(
+      new Request(
+        "https://cache.cartridges.internal/browse?section=top_rated&limit=2&offset=0&nsfw=0&v=10"
+      )
+    );
+    assert.ok(cachedResp);
+    const cachedPayload = await cachedResp.json();
+    assert.deepEqual(Object.keys(cachedPayload).sort(), ["has_more", "results"]);
+    assert.equal(cachedPayload.has_more, true);
+    assert.equal(cachedPayload.results[0].themes, undefined);
+    assert.equal(cachedPayload.results[0].external_games, undefined);
+
+    const resp2 = await worker.fetch(new Request(url), env);
+    assert.equal(resp2.status, 200);
+    const body2 = await resp2.json();
+    assert.deepEqual(body2.results.map((g) => g.id), [30, 31]);
+    assert.equal(body2.results[0].themes, undefined);
+    assert.equal(body2.results[0].external_games, undefined);
+    assert.equal(igdbCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("optional RATE_LIMITER blocks with 429 Retry-After, allows, and fails open on errors", async () => {
+  resetMemoryTokenForTests();
+  const observedKeys = [];
+  let outcome = { success: false };
+  let shouldThrow = false;
+  const env = {
+    TWITCH_CLIENT_ID: "cid",
+    TWITCH_CLIENT_SECRET: "sec",
+    __TEST_CACHE: createMemoryCache(),
+    RATE_LIMITER: {
+      async limit({ key }) {
+        observedKeys.push(key);
+        if (shouldThrow) throw new Error("rate limiter unavailable");
+        return outcome;
+      },
+    },
+  };
+
+  const blocked = await worker.fetch(
+    new Request("https://proxy.test/search?q=a", {
+      headers: { "CF-Connecting-IP": "203.0.113.5" },
+    }),
+    env
+  );
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get("Retry-After"), "10");
+  assert.equal(blocked.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await blocked.json(), {
+    error: "Rate limit exceeded. Try again shortly.",
+  });
+  assert.deepEqual(observedKeys, ["203.0.113.5"]);
+
+  outcome = { success: true };
+  const allowed = await worker.fetch(
+    new Request("https://proxy.test/search?q=a", {
+      headers: { "CF-Connecting-IP": "203.0.113.5" },
+    }),
+    env
+  );
+  assert.equal(allowed.status, 400);
+  assert.equal(observedKeys.length, 2);
+
+  shouldThrow = true;
+  const failedOpen = await worker.fetch(
+    new Request("https://proxy.test/search?q=a"),
+    env
+  );
+  assert.equal(failedOpen.status, 400);
+  assert.deepEqual(observedKeys, ["203.0.113.5", "203.0.113.5", "anonymous"]);
 });

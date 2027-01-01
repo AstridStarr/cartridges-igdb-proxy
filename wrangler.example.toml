@@ -12,3 +12,11 @@ enabled = true
 [[kv_namespaces]]
 binding = "IGDB_KV"
 id = "YOUR_KV_NAMESPACE_ID"
+
+# Optional: per-IP rate limiting for public instances.
+# [[ratelimits]]
+# name = "RATE_LIMITER"
+# namespace_id = "1001"
+# [ratelimits.simple]
+# limit = 120
+# period = 60

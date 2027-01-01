@@ -37,7 +37,8 @@ Lightweight, edge-cached Cloudflare Worker that proxies [IGDB v4](https://api-do
          npx wrangler kv namespace create IGDB_KV
 
      Paste the returned `id` into `[[kv_namespaces]]` in `wrangler.toml`.
-   - *(Optional)* Remove the `[[kv_namespaces]]` block entirely if you do not want to use KV (tokens will be cached per isolate in memory).
+   - *(Optional)* Remove the `[[kv_namespaces]]` block if you prefer per-isolate in-memory token caching.
+   - *(Optional)* For public instances, uncomment the `[[ratelimits]]` block in `wrangler.example.toml` to enable per-IP rate limiting.
 
 4. **Set Twitch credentials as Worker secrets**
 
@@ -66,7 +67,7 @@ Run the local dev server or unit test suite:
 
 ## Using Your Own Proxy with Cartridges
 
-Open **Settings → Metadata provider** in [Cartridges](https://github.com/AstridStarr/Cartridges), select **Custom Proxy**, and paste your deployed `https://*.workers.dev` (or custom domain) URL—no app rebuild required.
+Open **Settings → Game data** in [Cartridges](https://github.com/AstridStarr/Cartridges), select **Custom proxy**, and paste your deployed `https://*.workers.dev` (or custom domain) URL—no app rebuild required.
 
 ## License
 

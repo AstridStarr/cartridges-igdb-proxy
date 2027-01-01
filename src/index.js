@@ -13,9 +13,8 @@ const GAME_DETAIL_CACHE_TTL_SEC = 86400; // 24 hours
 const GAME_DETAIL_SWR_SEC = 3600;        // 1 hour stale-while-revalidate
 
 const SEARCH_POOL_LIMIT = 100;
-const MAX_SEARCH_OFFSET = SEARCH_POOL_LIMIT;
 const CACHE_ORIGIN = "https://cache.cartridges.internal";
-const CACHE_SCHEMA_VERSION = 9;
+const CACHE_SCHEMA_VERSION = 10;
 const TWITCH_TIMEOUT_MS = 8000;
 const IGDB_TIMEOUT_MS = 10000;
 
@@ -385,11 +384,13 @@ const DETAIL_FIELDS = [
 let memoryToken = null;
 let inFlightTokenPromise = null;
 let inFlightForceRefreshPromise = null;
+let tokenGeneration = 0;
 
 export function resetMemoryTokenForTests() {
   memoryToken = null;
   inFlightTokenPromise = null;
   inFlightForceRefreshPromise = null;
+  tokenGeneration = 0;
 }
 
 function isTimeoutError(err) {
@@ -730,12 +731,25 @@ export async function getTwitchToken(env, forceRefresh = false) {
   }
 
   const fetchToken = async () => {
+    const startGen = tokenGeneration;
     if (!forceRefresh && env.IGDB_KV) {
       try {
         const cached = await env.IGDB_KV.get(KV_TOKEN_KEY, { type: "json" });
         if (cached && cached.access_token && cached.expires_at > nowSec + 3600) {
-          memoryToken = cached;
-          return cached.access_token;
+          if (startGen === tokenGeneration) {
+            memoryToken = cached;
+            return cached.access_token;
+          }
+          if (
+            memoryToken &&
+            memoryToken.access_token &&
+            memoryToken.expires_at > nowSec + 3600
+          ) {
+            return memoryToken.access_token;
+          }
+          if (inFlightForceRefreshPromise) {
+            return inFlightForceRefreshPromise;
+          }
         }
       } catch (kvErr) {
         console.error("IGDB_KV get failed, continuing with OAuth:", kvErr);
@@ -787,6 +801,7 @@ export async function getTwitchToken(env, forceRefresh = false) {
   };
 
   if (forceRefresh) {
+    tokenGeneration += 1;
     const promise = fetchToken().finally(() => {
       if (inFlightForceRefreshPromise === promise) {
         inFlightForceRefreshPromise = null;
@@ -825,6 +840,7 @@ async function queryIgdb(env, endpoint, apicalypseBody) {
   if (resp.status === 401) {
     await resp.body?.cancel();
     memoryToken = null;
+    tokenGeneration += 1;
     token = await getTwitchToken(env, true);
     resp = await send(token);
   }
@@ -871,8 +887,8 @@ async function fetchIgdbJson(env, endpoint, apicalypseBody, context) {
     };
   }
   if (!resp.ok) {
-    await resp.body?.cancel();
-    console.error(`IGDB ${context} failed (${resp.status})`);
+    const text = await resp.text().catch(() => "");
+    console.error(`IGDB ${context} failed (${resp.status}): ${text.slice(0, 300)}`);
     return {
       response: jsonResponse(
         { error: "IGDB upstream error", status: resp.status },
@@ -919,6 +935,24 @@ export default {
       );
     }
 
+    if (env?.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function") {
+      try {
+        const ip = request.headers.get("CF-Connecting-IP") || "anonymous";
+        const { success } = await env.RATE_LIMITER.limit({ key: ip });
+        if (!success) {
+          return jsonResponse(
+            { error: "Rate limit exceeded. Try again shortly." },
+            429,
+            { "Retry-After": "10", "Cache-Control": "no-store" },
+            isHead,
+            env
+          );
+        }
+      } catch (err) {
+        console.error("Rate limiter failed, allowing request:", err);
+      }
+    }
+
     // Endpoint 1: GET /home (Trending, Top Rated, Most Anticipated)
     if (path === "/home" || path === "/discover") {
       const limit = Math.min(
@@ -957,30 +991,15 @@ export default {
             `};`,
           ].join("\n");
 
-          const multiResp = await queryIgdb(env, "multiquery", multiBody);
-          if (multiResp.status === 429) {
-            await multiResp.body?.cancel();
-            return jsonResponse(
-              { error: "Upstream IGDB rate limit exceeded" },
-              429,
-              { "Retry-After": "2", "Cache-Control": "no-store" },
-              false,
-              env
-            );
-          }
-          if (!multiResp.ok) {
-            const text = await multiResp.text();
-            console.error(`IGDB /home multiquery failed (${multiResp.status}): ${text.slice(0, 300)}`);
-            return jsonResponse(
-              { error: "IGDB upstream error", status: multiResp.status },
-              502,
-              { "Cache-Control": "no-store" },
-              false,
-              env
-            );
-          }
+          const multiResult = await fetchIgdbJson(
+            env,
+            "multiquery",
+            multiBody,
+            "/home multiquery"
+          );
+          if (multiResult.response) return multiResult.response;
 
-          const blocks = await multiResp.json();
+          const blocks = multiResult.data;
           const byName = Object.create(null);
           if (Array.isArray(blocks)) {
             for (const block of blocks) {
@@ -1125,30 +1144,10 @@ export default {
             ].join(" ");
 
             try {
-              const igdbResp = await queryIgdb(env, "games", queryBody);
-              if (igdbResp.status === 429) {
-                await igdbResp.body?.cancel();
-                return jsonResponse(
-                  { error: "Upstream IGDB rate limit exceeded" },
-                  429,
-                  { "Retry-After": "2", "Cache-Control": "no-store" },
-                  false,
-                  env
-                );
-              }
-              if (!igdbResp.ok) {
-                await igdbResp.body?.cancel();
-                console.error(`IGDB /search failed (${igdbResp.status})`);
-                return jsonResponse(
-                  { error: "IGDB upstream error", status: igdbResp.status },
-                  502,
-                  { "Cache-Control": "no-store" },
-                  false,
-                  env
-                );
-              }
+              const result = await fetchIgdbJson(env, "games", queryBody, "/search");
+              if (result.response) return result.response;
 
-              const games = await igdbResp.json();
+              const games = result.data;
               const normalized = Array.isArray(games)
                 ? games
                     .filter(
@@ -1432,7 +1431,7 @@ export default {
         cacheSwr = SEARCH_SWR_SEC;
       }
 
-      const rawResp = await withEdgeCache(
+      const entryResp = await withEdgeCache(
         new Request(cacheUrl, { method: "GET" }),
         env,
         ctx,
@@ -1447,8 +1446,16 @@ export default {
             );
             if (result.response) return result.response;
             const raw = Array.isArray(result.data) ? result.data : [];
+            const hasMore = raw.length > limit;
+            const results = raw
+              .slice(0, limit)
+              .filter(
+                (g) =>
+                  isMainGame(g) && !isMobileOnlyGame(g) && (includeNsfw || !isNsfwGame(g))
+              )
+              .map(normalizeGameSummary);
             return jsonResponse(
-              raw,
+              { results, has_more: hasMore },
               200,
               {
                 "Cache-Control": `public, max-age=${cacheTtl}, stale-while-revalidate=${cacheSwr}`,
@@ -1462,25 +1469,17 @@ export default {
         }
       );
 
-      if (!rawResp.ok) {
-        return toHeadIfNeeded(rawResp, isHead);
+      if (!entryResp.ok) {
+        return toHeadIfNeeded(entryResp, isHead);
       }
-      const raw = await rawResp.json();
-      const list = Array.isArray(raw) ? raw : [];
-      const hasMore = list.length > limit;
-      const results = list
-        .slice(0, limit)
-        .filter(
-          (g) =>
-            isMainGame(g) && !isMobileOnlyGame(g) && (includeNsfw || !isNsfwGame(g))
-        )
-        .map(normalizeGameSummary);
+      const payload = await entryResp.json();
+      const results = Array.isArray(payload.results) ? payload.results : [];
       return jsonResponse(
         {
           results,
           count: results.length,
           total: null,
-          has_more: hasMore,
+          has_more: Boolean(payload.has_more),
           offset,
           next_offset: offset + limit,
           limit,
@@ -1523,11 +1522,6 @@ export default {
           `  where game_id = ${gameId};`,
           `  limit 1;`,
           `};`,
-          `query game_versions "versions" {`,
-          `  fields games.id, games.name, games.cover.image_id, games.first_release_date, games.themes;`,
-          `  where game = ${gameId};`,
-          `  limit 10;`,
-          `};`,
           `query games "child_dlcs" {`,
           `  fields id, name, cover.image_id, first_release_date, game_type, themes;`,
           `  where parent_game = ${gameId} & game_type = (1,2,4,14);`,
@@ -1537,33 +1531,17 @@ export default {
         ].join("\n");
 
         try {
-          const igdbResp = await queryIgdb(env, "multiquery", multiBody);
-          if (igdbResp.status === 429) {
-            await igdbResp.body?.cancel();
-            return jsonResponse(
-              { error: "Upstream IGDB rate limit exceeded" },
-              429,
-              { "Retry-After": "2", "Cache-Control": "no-store" },
-              false,
-              env
-            );
-          }
-          if (!igdbResp.ok) {
-            const text = await igdbResp.text();
-            console.error(`IGDB /game/${gameId} failed (${igdbResp.status}): ${text.slice(0, 300)}`);
-            return jsonResponse(
-              { error: "IGDB upstream error", status: igdbResp.status },
-              502,
-              { "Cache-Control": "no-store" },
-              false,
-              env
-            );
-          }
+          const result = await fetchIgdbJson(
+            env,
+            "multiquery",
+            multiBody,
+            `/game/${gameId}`
+          );
+          if (result.response) return result.response;
 
-          const blocks = await igdbResp.json();
+          const blocks = result.data;
           let game = null;
           let ttb = null;
-          let versions = [];
           let childDlcs = [];
           if (Array.isArray(blocks)) {
             for (const block of blocks) {
@@ -1572,9 +1550,6 @@ export default {
               }
               if (block?.name === "ttb" && Array.isArray(block.result) && block.result.length > 0) {
                 ttb = normalizeTimeToBeat(block.result[0]);
-              }
-              if (block?.name === "versions" && Array.isArray(block.result)) {
-                versions = block.result;
               }
               if (block?.name === "child_dlcs" && Array.isArray(block.result)) {
                 childDlcs = block.result;
@@ -1592,7 +1567,7 @@ export default {
             );
           }
 
-          const relatedGames = extractRelatedGames(game, versions, includeNsfw, childDlcs);
+          const relatedGames = extractRelatedGames(game, [], includeNsfw, childDlcs);
           const similarGames = extractSimilarGames(game, includeNsfw);
           const videos = extractVideos(game);
           const steamAppId = extractSteamAppId(game);
